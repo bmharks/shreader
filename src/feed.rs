@@ -555,6 +555,50 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     start.contains("<html") || start.contains("<head") || start.contains("<!doctype html")
 }
 
+/// The feed of the publication a Substack author's profile page
+/// (`substack.com/@name`, or the older `substack.com/profile/…`) belongs to,
+/// at its own domain first, then at name.substack.com. Profiles link no
+/// feed, but the page carries the author's `primaryPublication` in its
+/// data. Empty for any other page, or if Substack changes how it's written.
+fn substack_profile_feeds(page: &[u8], page_url: &Url) -> Vec<Url> {
+    let host = page_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = page_url.path();
+    if !matches!(host.as_str(), "substack.com" | "www.substack.com")
+        || !(path.starts_with("/@") || path.starts_with("/profile/"))
+    {
+        return Vec::new();
+    }
+    let page = String::from_utf8_lossy(page);
+    // The data may be inside a JavaScript string, with its quotes escaped
+    let Some(start) = page.find("\"primaryPublication\":{").or_else(|| page.find("primaryPublication\\\":{")) else {
+        return Vec::new();
+    };
+    let window: String = page[start..].chars().take(3000).collect::<String>().replace("\\\"", "\"");
+    // The publication's own fields come before any nested object's
+    let window = window.split_once('{').map_or("", |(_, rest)| rest);
+    let window = &window[..window.find('{').unwrap_or(window.len())];
+    let field = |name: &str| {
+        let after = &window[window.find(&format!("\"{}\":\"", name))? + name.len() + 4..];
+        Some(after[..after.find('"')?].to_ascii_lowercase())
+    };
+    // Plain host names only: nothing that could change what's fetched
+    let host_name = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 253
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            && !name.starts_with(['.', '-'])
+            && !name.contains("..")
+    };
+    let mut feeds = Vec::new();
+    if let Some(domain) = field("custom_domain").filter(|d| host_name(d) && d.contains('.')) {
+        feeds.extend(Url::parse(&format!("https://{}/feed", domain)));
+    }
+    if let Some(name) = field("subdomain").filter(|n| host_name(n) && !n.contains('.')) {
+        feeds.extend(Url::parse(&format!("https://{}.substack.com/feed", name)));
+    }
+    feeds
+}
+
 /// The feeds a web page names in its `<link rel="alternate">` tags, as web
 /// addresses resolved against `page_url` (or the page's `<base>`)
 fn feed_links(page: &[u8], page_url: &Url) -> Vec<Url> {
@@ -973,6 +1017,11 @@ impl FeedFetcher {
         let local = Url::parse(url).is_ok_and(|u| is_local_address(&u));
         let linked = feed_links(&bytes, &page_url);
         let mut found = self.check_feeds(local, linked).await;
+        if found.is_empty() {
+            // A Substack author's profile: their publication's feed
+            let publication = substack_profile_feeds(&bytes, &page_url);
+            found = self.check_feeds(local, publication).await.into_iter().take(1).collect();
+        }
         if found.is_empty() && is_html {
             let common = COMMON_FEED_PATHS.iter().filter_map(|path| page_url.join(path).ok()).collect();
             // The first that works: they're often the same feed
@@ -1323,6 +1372,33 @@ mod tests {
         assert!(fetcher.check_feeds(false, vec![named]).await.is_empty() || proxy_configured());
         // A page at a local address the user typed may lead to local feeds
         assert_eq!(fetcher.check_feeds(true, vec![local_feed]).await.len(), 1);
+    }
+
+    /// A Substack profile page leads to its author's publication feed
+    #[test]
+    fn finds_a_substack_profiles_publication() {
+        let profile = Url::parse("https://substack.com/@kenklippenstein").unwrap();
+        let feeds = |page: &str, url: &Url| -> Vec<String> {
+            substack_profile_feeds(page.as_bytes(), url).iter().map(Url::to_string).collect()
+        };
+        // As the profile page has it (the publication's fields, then nested objects)
+        let page = r#"<script>window._preloads = {"profile":{"primaryPublication":{"id":7677,"subdomain":"kenklippenstein","custom_domain":"www.kenklippenstein.com","custom_domain_optional":false,"theme":{"subdomain":"other"}}}}</script>"#;
+        assert_eq!(
+            feeds(page, &profile),
+            ["https://www.kenklippenstein.com/feed", "https://kenklippenstein.substack.com/feed"]
+        );
+        // Inside a JavaScript string; no custom domain
+        let escaped = r#"JSON.parse("{\"primaryPublication\":{\"id\":1,\"subdomain\":\"letter\",\"custom_domain\":null}}")"#;
+        assert_eq!(feeds(escaped, &profile), ["https://letter.substack.com/feed"]);
+        // The older profile address
+        let old = Url::parse("https://substack.com/profile/1980988-ken-klippenstein").unwrap();
+        assert_eq!(feeds(page, &old).len(), 2);
+        // Only on Substack profiles, and only plain host names
+        assert!(feeds(page, &Url::parse("https://example.com/@kenklippenstein").unwrap()).is_empty());
+        assert!(feeds(page, &Url::parse("https://substack.com/home").unwrap()).is_empty());
+        let tricky = r#""primaryPublication":{"subdomain":"a/b","custom_domain":"evil.example/x?"}"#;
+        assert!(feeds(tricky, &profile).is_empty());
+        assert!(feeds("<html>No data</html>", &profile).is_empty());
     }
 
     /// Feed links in a page: alternates of feed types only, resolved
