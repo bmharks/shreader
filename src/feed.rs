@@ -393,10 +393,83 @@ impl Markup {
 pub(crate) fn feed_line(text: &str, markup: Markup, max_chars: usize) -> String {
     let text = match markup {
         Markup::Html => html_text(text),
-        Markup::References => html_text(&text.replace('<', "&lt;")),
+        Markup::References => html_text(&strip_leaked_formatting(text).replace('<', "&lt;")),
         Markup::Plain => text.to_string(),
     };
     clean_line(&text.replace('\u{a0}', " "), max_chars)
+}
+
+/// `text` without the formatting tags some publishing systems leak into
+/// plain-text titles, keeping what they wrap: The Register's "<span
+/// data-lab-text_size_desktop="44" class="t44">UK social security
+/// system</span> restores…". Only complete pairs are taken out (nested
+/// ones from the inside out): `<span>` and `<font>` with attributes, `<b>`,
+/// `<strong>`, `<em>` and `<i>` with or without. A headline that mentions
+/// a tag ("Why <div> soup still ships", "the <b> element") is left alone.
+fn strip_leaked_formatting(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    // Each pass takes out the innermost pairs; a title has few
+    for _ in 0..8 {
+        match strip_formatting_pairs(&text) {
+            std::borrow::Cow::Borrowed(_) => break,
+            std::borrow::Cow::Owned(fewer) => text = fewer.into(),
+        }
+    }
+    text
+}
+
+/// One pass of `strip_leaked_formatting`: the pairs with no tag inside.
+/// Borrowed back when there's nothing to take out.
+fn strip_formatting_pairs(text: &str) -> std::borrow::Cow<'_, str> {
+    const NEED_ATTRIBUTES: &[&str] = &["span", "font"];
+    const PLAIN_TOO: &[&str] = &["b", "strong", "em", "i"];
+
+    /// The tag at the start of `rest` ("<span class=…>"): its name and length
+    fn opening_tag(rest: &str) -> Option<(String, usize)> {
+        let end = rest.find('>')?;
+        let inside = &rest[1..end];
+        if inside.contains('<') {
+            return None;
+        }
+        let name_len = inside.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(inside.len());
+        let name = inside[..name_len].to_ascii_lowercase();
+        let attributes = inside[name_len..].trim();
+        let has_attributes = attributes.contains('=') && inside[name_len..].starts_with(char::is_whitespace);
+        let allowed = (NEED_ATTRIBUTES.contains(&name.as_str()) && has_attributes)
+            || (PLAIN_TOO.contains(&name.as_str()) && (attributes.is_empty() || has_attributes));
+        allowed.then_some((name, end + 1))
+    }
+
+    if !text.contains('<') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let pair = opening_tag(rest).and_then(|(name, open_len)| {
+            let after = &rest[open_len..];
+            let inner_len = after.find('<')?;
+            let close = format!("</{}>", name);
+            after[inner_len..]
+                .get(..close.len())
+                .filter(|c| c.eq_ignore_ascii_case(&close))
+                .map(|_| (open_len, inner_len, close.len()))
+        });
+        match pair {
+            Some((open_len, inner_len, close_len)) => {
+                out.push_str(&rest[open_len..open_len + inner_len]);
+                rest = &rest[open_len + inner_len + close_len..];
+            }
+            None => {
+                out.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    if out == text { text.into() } else { out.into() }
 }
 
 /// The text of an HTML fragment, as the HTML standard reads it: html5ever's
@@ -1525,6 +1598,34 @@ mod tests {
 
     /// Character references are read as the HTML standard says, browsers'
     /// quirks included.
+    /// Formatting tags leaked into a plain-text title are dropped, keeping
+    /// their text; tags a headline talks about stay
+    #[test]
+    fn leaked_formatting_is_taken_out_of_titles() {
+        let read = |text: &str| feed_line(text, Markup::References, 300);
+        assert_eq!(
+            read(r#"<span data-lab-text_size_desktop="44" class="t44">UK social security system</span> restores Universal Credit"#),
+            "UK social security system restores Universal Credit"
+        );
+        assert_eq!(
+            read(r#"Ban relies on <span data-lab-font_weight_desktop="font-weight-bold" class="font-weight-bold m-font-weight-bold">REDACTED</span> and big mistakes"#),
+            "Ban relies on REDACTED and big mistakes"
+        );
+        assert_eq!(read("The <em>real</em> cost of <B>AI</B>"), "The real cost of AI");
+        assert_eq!(read("Nested <b><i>tags</i></b> go too"), "Nested tags go too");
+        // Talking about tags
+        for headline in [
+            "Why <div> soup still ships",
+            "The <b> element isn't deprecated",
+            "Use <span> and </span> sparingly",
+            "<span>Bare spans</span> could be a headline about HTML",
+            "a < b and c > d",
+            "Unclosed <span class=\"x\">tag",
+        ] {
+            assert_eq!(read(headline), headline);
+        }
+    }
+
     #[test]
     fn html_character_references_follow_the_standard() {
         let read = |text: &str| feed_line(text, Markup::References, 200);
