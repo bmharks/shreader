@@ -421,6 +421,9 @@ pub enum Message {
     SetNotifications(bool),
     SetLightMode(bool),
     ToggleUnreadFirst,
+    /// With Unread first on: opens the view's oldest unread story, the last
+    /// of the unread ones
+    JumpToOldestUnread,
     /// The window's close button
     WindowCloseRequested,
     /// From the tray, or a second copy of the app
@@ -1567,6 +1570,27 @@ impl RssApp {
                 self.keep_in_tray = on;
                 let _ = self.db.set_setting(KEEP_IN_TRAY_SETTING, if on { "true" } else { "false" });
                 Task::none()
+            }
+            Message::JumpToOldestUnread => {
+                let unread = ArticleFilter { unread_only: true, ..self.list_filter() };
+                let count = self.db.count_articles(&unread).unwrap_or(0);
+                let oldest = count.checked_sub(1).and_then(|last| {
+                    let only_it = ArticleFilter { limit: Some(1), offset: Some(last), ..unread };
+                    self.db.get_articles(&only_it).ok()?.into_iter().next()
+                });
+                let Some(oldest) = oldest else {
+                    self.status_message = Some(("No unread stories here.".to_string(), false));
+                    return Task::none();
+                };
+                // Past the loaded part of the list: load down to it (as
+                // `reload_articles` does for the open story)
+                if !self.articles.iter().any(|a| a.id == oldest.id) {
+                    self.selected_article_id = Some(oldest.id);
+                    self.reload_articles();
+                }
+                let select = self.update(Message::SelectArticle(oldest.id));
+                let scroll = scroll_into_view(article_list_scroll_id(), story_card_id(oldest.id));
+                Task::batch([select, then_redraw(scroll)])
             }
             Message::ToggleUnreadFirst => {
                 self.unread_first = !self.unread_first;
@@ -4356,6 +4380,14 @@ impl RssApp {
                     .style(if self.unread_first { button::primary } else { button::secondary })
                     .on_press(Message::ToggleUnreadFirst),
             );
+            if self.unread_first {
+                header_row = header_row.push(
+                    button(text("Oldest unread").size(12))
+                        .padding([4, 8])
+                        .style(button::secondary)
+                        .on_press(Message::JumpToOldestUnread),
+                );
+            }
         }
         let header_row = header_row.push(
             button(text("Mark All Read").size(12))
@@ -5516,6 +5548,38 @@ mod tests {
         let _ = app.update(super::Message::ToggleUnreadFirst);
         assert_eq!(ids(&app).last(), Some(&start[1]));
         assert!(app.list_generation > generation);
+    }
+
+    /// "Oldest unread" opens the last unread story, loading the list down
+    /// to it when it's past the loaded part
+    #[tokio::test]
+    async fn jumps_to_the_oldest_unread_story() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let feed = db.add_or_update_feed("https://t.example/rss", "T", None, None, None).unwrap();
+        let count = super::ARTICLE_PAGE_SIZE + 5;
+        for n in 0..count {
+            let hash = format!("story-{}", n);
+            // Oldest first: story-0 is the oldest
+            let published = chrono::Utc::now() - chrono::Duration::hours((count - n) as i64);
+            db.upsert_article(feed, None, &hash, &hash, None, None, None, None, None, Some(published), None).unwrap();
+        }
+        let all = db.get_articles(&Default::default()).unwrap();
+        let oldest = all.last().unwrap().id;
+        let second_oldest = all[all.len() - 2].id;
+        // The oldest is read: the oldest unread is the one after it
+        db.set_article_read(oldest, true).unwrap();
+
+        let (mut app, _) = RssApp::new(db.clone(), false);
+        let _ = app.update(super::Message::SelectFilter(super::ActiveFilter::All));
+        if !app.unread_first {
+            let _ = app.update(super::Message::ToggleUnreadFirst);
+        }
+        assert!(app.articles.iter().all(|a| a.id != second_oldest), "past the first page");
+
+        let _ = app.update(super::Message::JumpToOldestUnread);
+        assert_eq!(app.selected_article_id, Some(second_oldest));
+        assert_eq!(app.open_article.as_ref().map(|a| a.id), Some(second_oldest));
+        assert!(app.articles.iter().any(|a| a.id == second_oldest));
     }
 
     /// A story read beyond the first page stays shown on reload, even though
