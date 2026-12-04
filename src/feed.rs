@@ -493,10 +493,112 @@ fn parse_feed(bytes: &[u8]) -> feed_rs::parser::ParseFeedResult<feed_rs::model::
 }
 
 /// What `FeedFetcher::preview` found at a URL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedPreview {
     pub title: Option<String>,
     pub story_count: usize,
+}
+
+/// A feed found by looking up an address
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundFeed {
+    pub url: String,
+    pub preview: FeedPreview,
+}
+
+/// In the Add feed dialog's picker, when a page has several feeds
+impl std::fmt::Display for FoundFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.preview.title {
+            Some(title) => write!(f, "{} ({})", title, self.url),
+            None => f.write_str(&self.url),
+        }
+    }
+}
+
+/// What a looked-up address turned out to be
+#[derive(Debug, Clone)]
+pub enum Discovery {
+    /// A feed
+    Feed(FeedPreview),
+    /// A web page, and the feeds it leads to (at least one), in the order
+    /// the page lists them
+    Page(Vec<FoundFeed>),
+}
+
+/// How much of a web page is read for its feed links (they're in its
+/// `<head>`, at the top)
+const MAX_PAGE_SCAN_BYTES: usize = 1024 * 1024;
+/// At most this many of a page's feed links are checked
+const MAX_PAGE_FEEDS: usize = 8;
+/// Where sites commonly serve their feed, tried on a page that links none
+const COMMON_FEED_PATHS: &[&str] = &["/feed", "/rss", "/rss.xml", "/atom.xml", "/feed.xml", "/index.xml"];
+
+/// The title and story count of `bytes`, if they're a feed
+fn feed_preview(bytes: &[u8]) -> Option<FeedPreview> {
+    let parsed = parse_feed(bytes).ok()?;
+    let title = parsed
+        .title
+        .map(|t| {
+            feed_line(&t.content, Markup::of_title(&t, &parsed.feed_type), MAX_TITLE_CHARS)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|t| !t.is_empty());
+    Some(FeedPreview { title, story_count: parsed.entries.len() })
+}
+
+/// A page served without a content type that says so
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    start.contains("<html") || start.contains("<head") || start.contains("<!doctype html")
+}
+
+/// The feeds a web page names in its `<link rel="alternate">` tags, as web
+/// addresses resolved against `page_url` (or the page's `<base>`)
+fn feed_links(page: &[u8], page_url: &Url) -> Vec<Url> {
+    const FEED_TYPES: &[&str] =
+        &["application/rss+xml", "application/atom+xml", "application/feed+json", "application/rdf+xml"];
+    let mut end = page.len().min(MAX_PAGE_SCAN_BYTES);
+    // At a character boundary (a cut-off character would be replaced anyway)
+    while end > 0 && end < page.len() && (page[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    let html = scraper::Html::parse_document(&String::from_utf8_lossy(&page[..end]));
+
+    let mut base = page_url.clone();
+    let mut links = Vec::new();
+    // Every element, in document order (a flat walk: no recursion)
+    for element in html.tree.nodes().filter_map(|node| node.value().as_element()) {
+        let attr = |name: &str| element.attr(name).map(str::trim).filter(|v| !v.is_empty());
+        match element.name() {
+            "base" if links.is_empty() => {
+                if let Some(href) = attr("href").and_then(|href| page_url.join(href).ok()) {
+                    base = href;
+                }
+            }
+            "link" => {
+                let rel = attr("rel").unwrap_or("").to_ascii_lowercase();
+                let kind = attr("type").unwrap_or("").to_ascii_lowercase();
+                let kind = kind.split(';').next().unwrap_or("").trim();
+                if !rel.split_ascii_whitespace().any(|r| r == "alternate") || !FEED_TYPES.contains(&kind) {
+                    continue;
+                }
+                let Some(url) = attr("href").and_then(|href| base.join(href).ok()) else {
+                    continue;
+                };
+                if matches!(url.scheme(), "http" | "https") && !links.contains(&url) {
+                    links.push(url);
+                }
+            }
+            _ => {}
+        }
+        if links.len() == MAX_PAGE_FEEDS {
+            break;
+        }
+    }
+    links
 }
 
 pub struct FeedFetcher {
@@ -823,31 +925,36 @@ impl FeedFetcher {
 
     /// Downloads and parses `url` without storing anything, so the Add Feed
     /// dialog can show the feed's title before subscribing.
-    pub async fn preview(&self, url: &str) -> Result<FeedPreview, String> {
+    /// Looks up the address typed into the Add feed dialog: a feed, or a
+    /// web page whose feeds are found from its links (or, failing those, at
+    /// the usual addresses like /feed).
+    pub async fn preview(&self, url: &str) -> Result<Discovery, String> {
         AssertUnwindSafe(self.try_preview(url))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err("Something went wrong reading that feed.".to_string()))
     }
 
-    async fn try_preview(&self, url: &str) -> Result<FeedPreview, String> {
-        let resp = self
-            .feed_client(url)
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "The site took too long to respond.".to_string()
-                } else {
-                    "Couldn't reach that address.".to_string()
-                }
-            })?;
+    async fn try_preview(&self, url: &str) -> Result<Discovery, String> {
+        let resp = self.feed_client(url).get(url).send().await.map_err(|e| {
+            if e.is_timeout() {
+                "The site took too long to respond.".to_string()
+            } else {
+                "Couldn't reach that address.".to_string()
+            }
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("The site answered with HTTP {}.", status.as_u16()));
         }
+        // Where it ended up after redirects: the page's links are relative to that
+        let page_url = resp.url().clone();
+        let is_html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("html"));
 
         let bytes = read_limited(resp, MAX_FEED_BYTES).await.map_err(|e| {
             if e == "too large" {
@@ -856,23 +963,54 @@ impl FeedFetcher {
                 "The download was interrupted.".to_string()
             }
         })?;
-        let parsed = parse_feed(&bytes)
-            .map_err(|_| "That address isn't an RSS or Atom feed.".to_string())?;
+        if let Some(preview) = feed_preview(&bytes) {
+            return Ok(Discovery::Feed(preview));
+        }
 
-        let title = parsed
-            .title
-            .map(|t| {
-                feed_line(&t.content, Markup::of_title(&t, &parsed.feed_type), MAX_TITLE_CHARS)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .filter(|t| !t.is_empty());
+        // A web page: the feeds it links to, else the usual addresses
+        let is_html = is_html || looks_like_html(&bytes);
+        // Only a page the user gave a local address for may lead to one
+        let local = Url::parse(url).is_ok_and(|u| is_local_address(&u));
+        let linked = feed_links(&bytes, &page_url);
+        let mut found = self.check_feeds(local, linked).await;
+        if found.is_empty() && is_html {
+            let common = COMMON_FEED_PATHS.iter().filter_map(|path| page_url.join(path).ok()).collect();
+            // The first that works: they're often the same feed
+            found = self.check_feeds(local, common).await.into_iter().take(1).collect();
+        }
+        if found.is_empty() {
+            return Err(if is_html {
+                "That's a web page, and no feed was found on it.".to_string()
+            } else {
+                "That address isn't an RSS or Atom feed.".to_string()
+            });
+        }
+        Ok(Discovery::Page(found))
+    }
 
-        Ok(FeedPreview {
-            title,
-            story_count: parsed.entries.len(),
-        })
+    /// Fetches `urls` at once; the ones that are feeds, in the same order.
+    /// Found on a public page (not `local`), they're fetched like any public
+    /// download: a page can't lead the app to this machine or network. The
+    /// client checks names as it looks them up; numeric addresses are
+    /// checked here.
+    async fn check_feeds(&self, local: bool, urls: Vec<Url>) -> Vec<FoundFeed> {
+        let client = if local { &self.local_client } else { &self.client };
+        let urls = urls.into_iter().filter(|url| local || public_url_allowed(url));
+        let checks = urls.map(|url| async move {
+            let resp = client.get(url.as_str()).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = read_limited(resp, MAX_FEED_BYTES).await.ok()?;
+            Some(FoundFeed { url: url.to_string(), preview: feed_preview(&bytes)? })
+        });
+        let mut found: Vec<FoundFeed> = Vec::new();
+        for feed in futures::future::join_all(checks).await.into_iter().flatten() {
+            if !found.iter().any(|f| f.url == feed.url) {
+                found.push(feed);
+            }
+        }
+        found
     }
 
     /// Downloads an image from a story. Refuses web pages and anything over
@@ -1145,6 +1283,63 @@ mod tests {
         assert!(fetcher.preview(&format!("{}/good", base)).await.is_ok());
     }
 
+    /// A web page's address finds the feeds it links to, skipping links
+    /// that aren't feeds or don't work, each feed once
+    #[tokio::test]
+    async fn finds_the_feeds_a_web_page_links_to() {
+        let base = test_server().await;
+        let fetcher = FeedFetcher::new();
+        let urls = |found: Discovery| match found {
+            Discovery::Page(feeds) => feeds.into_iter().map(|f| (f.url, f.preview.title)).collect::<Vec<_>>(),
+            Discovery::Feed(_) => panic!("a page, not a feed"),
+        };
+        let good = (format!("{}/good", base), Some("Good Feed".to_string()));
+        assert_eq!(urls(fetcher.preview(&format!("{}/page", base)).await.unwrap()), [good.clone()]);
+        assert_eq!(
+            urls(fetcher.preview(&format!("{}/page-two", base)).await.unwrap()),
+            [good.clone(), (format!("{}/many", base), Some("Many".to_string()))]
+        );
+        // No links: the usual addresses are tried
+        assert_eq!(
+            urls(fetcher.preview(&format!("{}/plain-page", base)).await.unwrap()),
+            [(format!("{}/feed", base), Some("Good Feed".to_string()))]
+        );
+        // A feed is still just a feed, and other files aren't searched
+        assert!(matches!(fetcher.preview(&good.0).await.unwrap(), Discovery::Feed(_)));
+        let error = fetcher.preview(&format!("{}/text", base)).await.unwrap_err();
+        assert!(error.contains("isn't an RSS or Atom feed"), "{}", error);
+    }
+
+    /// Feeds found on a public page are fetched with the public client, so
+    /// a page can't lead the app to an address on this network
+    #[tokio::test]
+    async fn feeds_found_on_public_pages_stay_off_the_local_network() {
+        let base = test_server().await;
+        let fetcher = FeedFetcher::new();
+        let local_feed = Url::parse(&format!("{}/good", base)).unwrap();
+        assert!(fetcher.check_feeds(false, vec![local_feed.clone()]).await.is_empty());
+        // Named addresses are refused when looked up
+        let named = Url::parse(&format!("{}/good", base.replace("127.0.0.1", "localhost"))).unwrap();
+        assert!(fetcher.check_feeds(false, vec![named]).await.is_empty() || proxy_configured());
+        // A page at a local address the user typed may lead to local feeds
+        assert_eq!(fetcher.check_feeds(true, vec![local_feed]).await.len(), 1);
+    }
+
+    /// Feed links in a page: alternates of feed types only, resolved
+    /// against the page's `<base>`
+    #[test]
+    fn reads_feed_links_from_a_page() {
+        let page = br#"<html><head><base href="https://cdn.example/blog/">
+            <link rel="alternate" type="application/atom+xml" href="atom.xml">
+            <link rel="alternate" type="text/html" href="/other-language">
+            <link rel="alternate" type="application/rss+xml" href="javascript:alert(1)">
+            <link rel="alternate" type="application/feed+json" href="https://example.com/feed.json">
+            </head></html>"#;
+        let links = feed_links(page, &Url::parse("https://example.com/").unwrap());
+        let links: Vec<&str> = links.iter().map(Url::as_str).collect();
+        assert_eq!(links, ["https://cdn.example/blog/atom.xml", "https://example.com/feed.json"]);
+    }
+
     /// Which addresses count as deliberately local feeds.
     #[test]
     fn local_feed_addresses() {
@@ -1392,6 +1587,30 @@ mod tests {
                         p if p.starts_with("/redirect-to/") => {
                             let target = &p["/redirect-to/".len()..];
                             let _ = sock.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target).as_bytes()).await;
+                        }
+                        // Web pages, for finding feeds: one linking feeds (a
+                        // working one, a missing one, a stylesheet), one
+                        // linking none, and a text file
+                        "/page" | "/page-two" | "/plain-page" | "/text" => {
+                            let (kind, body) = match path.as_str() {
+                                "/page" => ("text/html; charset=utf-8", r#"<!DOCTYPE html><html><head><title>Blog</title>
+                                    <link rel="stylesheet" type="text/css" href="/style.css">
+                                    <link rel="alternate" type="application/rss+xml" href="/missing">
+                                    <link rel="Alternate" type="application/rss+xml; charset=utf-8" href="good">
+                                    </head><body>Hi</body></html>"#),
+                                "/page-two" => ("text/html", r#"<html><head>
+                                    <link rel="alternate" type="application/rss+xml" title="Posts" href="/good">
+                                    <link rel="alternate" type="application/atom+xml" title="Many" href="/many">
+                                    <link rel="alternate" type="application/rss+xml" href="/good">
+                                    </head></html>"#),
+                                "/plain-page" => ("text/html", "<html><head><title>No links</title></head><body></body></html>"),
+                                _ => ("text/plain", "Just some text"),
+                            };
+                            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", kind, body.len(), body).as_bytes()).await;
+                        }
+                        // Where a site commonly serves its feed
+                        "/feed" => {
+                            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", feed.len(), feed).as_bytes()).await;
                         }
                         "/drop" => {
                             // Promises 100000 bytes, sends a few, hangs up

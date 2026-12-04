@@ -12,7 +12,7 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, Vector}
 use crate::db::Database;
 use crate::opml;
 use crate::browser::{self, FirefoxProfile};
-use crate::feed::{FeedFetcher, FeedPreview, StoryImage};
+use crate::feed::{Discovery, FeedFetcher, FoundFeed, StoryImage};
 use crate::story_content::{self, Block, LinkSpan};
 use crate::context_menu::context_menu;
 use crate::follow_cursor::follow_cursor;
@@ -362,6 +362,9 @@ struct AddFeedDialog {
     /// Bumped on every URL edit; lookups for older URLs are ignored
     lookup_generation: u64,
     error: Option<String>,
+    /// The feeds found on the web page typed in (its address was replaced
+    /// by the first one's); several are offered to choose from
+    found: Vec<FoundFeed>,
 }
 
 /// Progress of fetching the typed URL to fill in the feed's name.
@@ -369,7 +372,8 @@ struct AddFeedDialog {
 enum FeedLookup {
     Idle,
     Pending,
-    Found { story_count: usize },
+    /// `from_page`: found on the web page that was typed in
+    Found { story_count: usize, from_page: bool },
     Failed(String),
 }
 
@@ -491,7 +495,9 @@ pub enum Message {
     AddFeedFolderSelected(FolderChoice),
     /// The URL stopped changing; fetch it if it's still the current one
     AddFeedLookupDue(u64),
-    AddFeedLookupDone(u64, Result<FeedPreview, String>),
+    AddFeedLookupDone(u64, Result<Discovery, String>),
+    /// One of the feeds found on the web page typed in
+    AddFeedChooseFound(FoundFeed),
     SubmitAddFeed,
     CancelAddFeed,
 
@@ -1375,6 +1381,7 @@ impl RssApp {
                     lookup: FeedLookup::Idle,
                     lookup_generation: 0,
                     error: None,
+                    found: Vec::new(),
                 });
                 text_input::focus(text_input::Id::new(ADD_FEED_URL_INPUT_ID))
             }
@@ -1384,6 +1391,7 @@ impl RssApp {
                 };
                 dialog.url = value;
                 dialog.error = None;
+                dialog.found.clear();
                 dialog.lookup_generation += 1;
                 // A name filled in from the previous URL no longer applies
                 if !dialog.name_edited {
@@ -1427,13 +1435,31 @@ impl RssApp {
                     return Task::none();
                 }
                 match result {
-                    Ok(preview) => {
-                        dialog.lookup = FeedLookup::Found { story_count: preview.story_count };
+                    Ok(Discovery::Feed(preview)) => {
+                        dialog.lookup = FeedLookup::Found { story_count: preview.story_count, from_page: false };
                         if !dialog.name_edited {
                             dialog.name = preview.title.unwrap_or_default();
                         }
                     }
+                    // A web page: its (first) feed is what's added
+                    Ok(Discovery::Page(feeds)) => {
+                        let first = feeds[0].clone();
+                        dialog.found = feeds;
+                        return self.update(Message::AddFeedChooseFound(first));
+                    }
                     Err(e) => dialog.lookup = FeedLookup::Failed(e),
+                }
+                Task::none()
+            }
+            Message::AddFeedChooseFound(feed) => {
+                if let Some(dialog) = &mut self.add_feed {
+                    // Set directly, not as an edit: no new lookup
+                    dialog.url = feed.url;
+                    dialog.error = None;
+                    dialog.lookup = FeedLookup::Found { story_count: feed.preview.story_count, from_page: true };
+                    if !dialog.name_edited {
+                        dialog.name = feed.preview.title.unwrap_or_default();
+                    }
                 }
                 Task::none()
             }
@@ -3402,10 +3428,17 @@ impl RssApp {
         let lookup_note: Element<'a, Message> = match &dialog.lookup {
             FeedLookup::Idle => Space::with_height(0).into(),
             FeedLookup::Pending => text("Looking up feed…").size(11).style(dim_text).into(),
-            FeedLookup::Found { story_count } => text(match story_count {
-                0 => "Found the feed. It has no stories right now.".to_string(),
-                1 => "Found the feed (1 story).".to_string(),
-                n => format!("Found the feed ({} stories).", n),
+            FeedLookup::Found { story_count, from_page } => text({
+                let stories = match story_count {
+                    0 => "no stories right now".to_string(),
+                    1 => "1 story".to_string(),
+                    n => format!("{} stories", n),
+                };
+                match (from_page, dialog.found.len()) {
+                    (false, _) => format!("Found the feed ({}).", stories),
+                    (true, 0 | 1) => format!("That's a web page. Found its feed ({}).", stories),
+                    (true, n) => format!("That's a web page with {} feeds. Choose one below.", n),
+                }
             })
             .size(11)
             .style(text::success)
@@ -3455,7 +3488,15 @@ impl RssApp {
                 // Fixed height so the note appearing doesn't move the fields below
                 container(lookup_note).height(Length::Fixed(16.0)),
             ]
-            .spacing(4),
+            .spacing(4)
+            // The feeds found on a web page, when there's a choice
+            .push_maybe((dialog.found.len() > 1).then(|| {
+                let chosen = dialog.found.iter().find(|f| f.url == dialog.url).cloned();
+                pick_list(dialog.found.clone(), chosen, Message::AddFeedChooseFound)
+                    .text_size(12)
+                    .padding(6)
+                    .width(Length::Fill)
+            })),
             column![
                 text("Name").size(12).style(dim_text),
                 text_input(
@@ -5482,6 +5523,40 @@ mod tests {
         assert_eq!(db.get_feed(copy).unwrap().unwrap().folder_id, Some(news));
         assert!(app.status_message.as_ref().is_some_and(|(_, error)| *error));
         assert_eq!(db.get_feed(original).unwrap().unwrap().folder_id, Some(tech));
+    }
+
+    /// A web page typed into Add feed is swapped for the feed found on it;
+    /// with several, choosing another swaps again without a new lookup
+    #[tokio::test]
+    async fn add_feed_uses_the_feed_found_on_a_web_page() {
+        use crate::feed::{Discovery, FeedPreview, FoundFeed};
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let (mut app, _) = RssApp::new(db, false);
+        let _ = app.update(super::Message::OpenAddFeed);
+        let _ = app.update(super::Message::AddFeedUrlChanged("https://blog.example".to_string()));
+        let generation = app.add_feed.as_ref().unwrap().lookup_generation;
+        let found = |url: &str, title: &str, story_count| FoundFeed {
+            url: url.to_string(),
+            preview: FeedPreview { title: Some(title.to_string()), story_count },
+        };
+        let posts = found("https://blog.example/feed.xml", "Posts", 10);
+        let comments = found("https://blog.example/comments.xml", "Comments", 3);
+        let page = Discovery::Page(vec![posts.clone(), comments.clone()]);
+        let _ = app.update(super::Message::AddFeedLookupDone(generation, Ok(page)));
+
+        let dialog = app.add_feed.as_ref().unwrap();
+        assert_eq!((dialog.url.as_str(), dialog.name.as_str()), ("https://blog.example/feed.xml", "Posts"));
+        assert_eq!(dialog.found.len(), 2);
+        assert_eq!(dialog.lookup, super::FeedLookup::Found { story_count: 10, from_page: true });
+
+        let _ = app.update(super::Message::AddFeedChooseFound(comments));
+        let dialog = app.add_feed.as_ref().unwrap();
+        assert_eq!((dialog.url.as_str(), dialog.name.as_str()), ("https://blog.example/comments.xml", "Comments"));
+        assert_eq!(dialog.lookup_generation, generation, "no new lookup");
+
+        // Typing a new address forgets the page's feeds
+        let _ = app.update(super::Message::AddFeedUrlChanged("https://other.example".to_string()));
+        assert!(app.add_feed.as_ref().unwrap().found.is_empty());
     }
 
     /// Reloading the view that's showing keeps the stories in the order
