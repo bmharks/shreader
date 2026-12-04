@@ -81,6 +81,8 @@ pub struct ArticleFilter {
     pub tag_id: Option<i64>,
     /// Only this story (to check whether it's part of a view)
     pub article_id: Option<i64>,
+    /// Only these stories (to check which are still part of a view)
+    pub article_ids: Option<Vec<i64>>,
     /// Unread stories before read ones (each newest first)
     pub unread_first: bool,
     pub limit: Option<usize>,

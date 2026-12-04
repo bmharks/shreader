@@ -800,6 +800,13 @@ impl Database {
             params_vec.push(Box::new(article_id));
         }
 
+        // Ids are numbers, so they're written into the query: a list can be
+        // longer than SQLite's limit on parameters
+        if let Some(ids) = &filter.article_ids {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            clause.push_str(&format!(" AND a.id IN ({})", ids.join(",")));
+        }
+
         // Searching All Stories finds tagged stories too (so none is ever
         // out of reach); searching a folder, feed or Unread keeps to what
         // they show

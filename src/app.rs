@@ -14,7 +14,8 @@ use crate::feed::{FeedFetcher, FeedPreview, StoryImage};
 use crate::story_content::{self, Block, LinkSpan};
 use crate::context_menu::context_menu;
 use crate::follow_cursor::follow_cursor;
-use crate::key_press::{find_anchor, on_key_press, restore_anchor, scroll_by_step, scroll_into_view};
+use crate::keep_place::keep_place;
+use crate::key_press::{on_key_press, scroll_by_step, scroll_into_view};
 use crate::lazy_load::on_visible;
 use crate::image_space::image_space;
 use crate::story_text::{find_matches, story_text, TextRange};
@@ -129,6 +130,12 @@ pub struct RssApp {
     article_render_limit: usize,
     /// How many stories the current view has in all
     article_total: usize,
+    /// What `articles` was loaded for: while it stays the same, reloads keep
+    /// the stories in the order they're shown (see `load_list_page`)
+    list_view: Option<ListView>,
+    /// Counts changes of `list_view`, so the story list knows a new view
+    /// from a reloaded one (see `keep_place`)
+    list_generation: u64,
     /// The open story's list entry (no body; see `reader_body`), while it's
     /// part of the current view
     open_article: Option<Article>,
@@ -387,9 +394,6 @@ pub enum Message {
     /// Stories were sorted into tags in the background (after a refresh):
     /// how many are in one
     TagsSorted(Result<usize, String>),
-    /// Reload after a refresh, then scroll the list so this story (with
-    /// how far below the list's top it was) is back where it was
-    ReloadKeepingPlace(Option<(i64, f32)>),
     /// From the reader: a story is (`true`) or isn't in a tag
     CorrectTag(i64, i64, bool),
     /// Left/Right arrow: open the previous (`false`) or next (`true`) story
@@ -556,6 +560,8 @@ impl RssApp {
             feeds: Vec::new(),
             articles: Vec::new(),
             article_render_limit: ARTICLE_PAGE_SIZE,
+            list_view: None,
+            list_generation: 0,
             article_total: 0,
             open_article: None,
             expanded_folders: HashSet::new(),
@@ -786,9 +792,43 @@ impl RssApp {
         self.open_article = Some(article);
     }
 
+    /// Loads the first `article_render_limit` stories of `filter`.
+    ///
+    /// Reloading the view that's showing (after a refresh, a story moving
+    /// to a tag, ...) keeps the stories where they are in the list rather
+    /// than sorting them again: with Unread first, every story read since
+    /// would otherwise move down to the read ones, changing the list around
+    /// the reader. New stories go in where the database puts them, stories
+    /// that left the view go. The order is sorted afresh when the view
+    /// changes (another feed, a search, Unread first switched).
     fn load_list_page(&mut self, filter: &ArticleFilter) {
         let page = ArticleFilter { limit: Some(self.article_render_limit), ..filter.clone() };
-        self.articles = self.db.get_articles(&page).unwrap_or_default();
+        let fresh = self.db.get_articles(&page).unwrap_or_default();
+
+        let view = ListView {
+            filter: self.active_filter.clone(),
+            search: self.search_query.clone(),
+            unread_first: self.unread_first,
+        };
+        if self.list_view.as_ref() != Some(&view) {
+            self.list_view = Some(view);
+            self.list_generation += 1;
+            self.articles = fresh;
+            return;
+        }
+
+        // Shown stories the new page doesn't reach (with Unread first, read
+        // ones moved further down) are still shown, if they're in the view
+        let fresh_ids: HashSet<i64> = fresh.iter().map(|a| a.id).collect();
+        let beyond: Vec<i64> = self.articles.iter().map(|a| a.id).filter(|id| !fresh_ids.contains(id)).collect();
+        let still_in = if beyond.is_empty() {
+            Vec::new()
+        } else {
+            let only_them = ArticleFilter { article_ids: Some(beyond), ..filter.clone() };
+            self.db.get_articles(&only_them).unwrap_or_default()
+        };
+        self.articles = keep_order(&self.articles, fresh, still_in);
+        self.article_render_limit = self.article_render_limit.max(self.articles.len());
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -818,20 +858,14 @@ impl RssApp {
         match message {
             Message::TagsSorted(result) => {
                 match result {
-                    Ok(_) => self.reload_keeping_place(),
+                    Ok(_) => {
+                        self.reload_data();
+                        Task::none()
+                    }
                     Err(e) => {
                         tracing::warn!("Sorting stories into tags failed: {}", e);
                         Task::none()
                     }
-                }
-            }
-            Message::ReloadKeepingPlace(anchor) => {
-                self.reload_data();
-                match anchor {
-                    Some((id, from_top)) => {
-                        then_redraw(restore_anchor(article_list_scroll_id(), story_card_id(id), from_top))
-                    }
-                    None => Task::none(),
                 }
             }
             Message::CorrectTag(article_id, tag_id, is_tag) => {
@@ -1584,7 +1618,8 @@ impl RssApp {
                         }
                         message += &held_back_note(&summaries);
                         self.status_message = Some((message, !failed.is_empty()));
-                        return Task::batch([self.reload_keeping_place(), self.sort_into_tags()]);
+                        self.reload_data();
+                        return self.sort_into_tags();
                     }
                     Err(e) => {
                         self.status_message = Some((format!("Sync failed: {}", e), true));
@@ -1716,7 +1751,8 @@ impl RssApp {
                     }
                     Err(e) => (format!("Couldn't refresh {}: {}", name, e), true),
                 });
-                Task::batch([self.reload_keeping_place(), self.sort_into_tags()])
+                self.reload_data();
+                self.sort_into_tags()
             }
             Message::MarkAllRead => {
                 let (target_feed, target_folder) = match self.active_filter {
@@ -2242,27 +2278,9 @@ impl RssApp {
         )
     }
 
-    /// Fetches the given feeds in the background; reports with
-    /// `PartialRefreshFinished`. Shares the "syncing" state with Refresh All,
-    /// so the two never run at once.
     /// Embeds new stories in folders with tags and sorts stories into tags,
     /// in the background (see `sort_stories`). After every refresh, and at
     /// start (the trainer may have put a new model to use).
-    /// Reloads everything after stories arrived or moved without the reader
-    /// asking (a refresh, sorting into tags), keeping the story list where
-    /// it was on screen. Plain `reload_data` keeps the list's scroll offset,
-    /// so new stories above the open one pushed it down out of view.
-    ///
-    /// The open story's card stays put if it's showing, otherwise the top
-    /// one showing does. It's measured first, then `ReloadKeepingPlace`
-    /// reloads and scrolls back to it: iced lays out the new list before
-    /// running the scroll.
-    fn reload_keeping_place(&self) -> Task<Message> {
-        let cards = self.articles.iter().map(|a| (story_card_id(a.id).into(), a.id)).collect();
-        let open = self.selected_article_id.map(story_card_id);
-        find_anchor(article_list_scroll_id(), cards, open).map(Message::ReloadKeepingPlace)
-    }
-
     fn sort_into_tags(&self) -> Task<Message> {
         let db = self.db.clone();
         Task::perform(
@@ -2275,6 +2293,9 @@ impl RssApp {
         )
     }
 
+    /// Fetches the given feeds in the background; reports with
+    /// `PartialRefreshFinished`. Shares the "syncing" state with Refresh All,
+    /// so the two never run at once.
     fn refresh_feeds(&mut self, name: String, feed_ids: Vec<i64>) -> Task<Message> {
         if self.is_syncing() {
             self.status_message =
@@ -4315,6 +4336,12 @@ impl RssApp {
             .id(article_list_scroll_id())
             .width(Length::Fill)
             .height(Length::Fill);
+        // Stories arriving or leaving don't move what's being read
+        let scroll_list = keep_place(
+            scroll_list,
+            self.list_generation,
+            self.selected_article_id.map(story_card_id),
+        );
 
         container(
             column![search_box, header_row, horizontal_rule(1), scroll_list]
@@ -5038,6 +5065,46 @@ fn story_card_id(article_id: i64) -> container::Id {
     container::Id::new(format!("story-{}", article_id))
 }
 
+/// What the story list is showing (see `RssApp::load_list_page`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListView {
+    filter: ActiveFilter,
+    search: String,
+    unread_first: bool,
+}
+
+/// The reloaded story list, in the order it was shown: `shown`'s stories
+/// that are still in the view (in `fresh`, the database's new page, or in
+/// `still_in`), each followed by the stories new to the list that the
+/// database put after it. New stories it put before them all come first.
+fn keep_order(shown: &[Article], fresh: Vec<Article>, still_in: Vec<Article>) -> Vec<Article> {
+    let shown_ids: HashSet<i64> = shown.iter().map(|a| a.id).collect();
+    let mut current: HashMap<i64, Article> = still_in.into_iter().map(|a| (a.id, a)).collect();
+    let mut first = Vec::new();
+    let mut after: HashMap<i64, Vec<Article>> = HashMap::new();
+    let mut previous = None;
+    for article in fresh {
+        if shown_ids.contains(&article.id) {
+            previous = Some(article.id);
+            current.insert(article.id, article);
+        } else if let Some(id) = previous {
+            after.entry(id).or_default().push(article);
+        } else {
+            first.push(article);
+        }
+    }
+
+    let mut list = first;
+    for article in shown {
+        // Up to date (read, starred, title) from the database
+        if let Some(article) = current.remove(&article.id) {
+            list.push(article);
+        }
+        list.extend(after.remove(&article.id).unwrap_or_default());
+    }
+    list
+}
+
 /// The current find match (reported by `story_text`, to scroll to it)
 fn find_match_id() -> container::Id {
     container::Id::new("find-match")
@@ -5212,11 +5279,78 @@ mod tests {
         assert_eq!(super::format_date_in(story, story + chrono::Duration::hours(3), &new_york), "3h ago");
     }
 
-    /// Sorting into tags finished. The reload waits for the list to be
-    /// measured on screen, which needs a window: here it's done directly.
+    /// Sorting into tags finished
     fn sorted(app: &mut super::RssApp, result: Result<usize, String>) {
         let _ = app.update(super::Message::TagsSorted(result));
-        let _ = app.update(super::Message::ReloadKeepingPlace(None));
+    }
+
+    /// Reloading the view that's showing keeps the stories in the order
+    /// they're shown: with Unread first, a story just read stays where it
+    /// is and new stories go on top. Changing the view sorts afresh.
+    #[tokio::test]
+    async fn reloads_keep_the_list_in_its_order() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let feed = db.add_or_update_feed("https://t.example/rss", "T", None, None, None).unwrap();
+        let add = |n: usize| {
+            let hash = format!("story-{}", n);
+            db.upsert_article(feed, None, &hash, &hash, None, None, None, None, None, None, None).unwrap();
+        };
+        (0..4).for_each(add);
+
+        let (mut app, _) = RssApp::new(db.clone(), false);
+        let _ = app.update(super::Message::SelectFilter(super::ActiveFilter::All));
+        if !app.unread_first {
+            let _ = app.update(super::Message::ToggleUnreadFirst);
+        }
+        let ids = |app: &RssApp| app.articles.iter().map(|a| a.id).collect::<Vec<_>>();
+        let start = ids(&app);
+        assert_eq!(start.len(), 4);
+
+        // Read the second story: still second after a reload
+        let _ = app.update(super::Message::SelectArticle(start[1]));
+        let generation = app.list_generation;
+        app.reload_data();
+        assert_eq!(ids(&app), start);
+        assert!(app.articles[1].is_read);
+        assert_eq!(app.list_generation, generation, "the same view, so the list keeps its place");
+
+        // A new story arrives on top
+        add(4);
+        app.reload_data();
+        let with_new = ids(&app);
+        assert_eq!(with_new.len(), 5);
+        assert!(!start.contains(&with_new[0]));
+        assert_eq!(with_new[1..], start[..]);
+
+        // Switching Unread first off and on sorts the read story last
+        let _ = app.update(super::Message::ToggleUnreadFirst);
+        let _ = app.update(super::Message::ToggleUnreadFirst);
+        assert_eq!(ids(&app).last(), Some(&start[1]));
+        assert!(app.list_generation > generation);
+    }
+
+    /// A story read beyond the first page stays shown on reload, even though
+    /// Unread first puts it past the page now
+    #[tokio::test]
+    async fn read_stories_past_the_page_stay_shown() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let feed = db.add_or_update_feed("https://t.example/rss", "T", None, None, None).unwrap();
+        for n in 0..super::ARTICLE_PAGE_SIZE {
+            let hash = format!("story-{}", n);
+            db.upsert_article(feed, None, &hash, &hash, None, None, None, None, None, None, None).unwrap();
+        }
+        let (mut app, _) = RssApp::new(db.clone(), false);
+        let _ = app.update(super::Message::SelectFilter(super::ActiveFilter::All));
+        if !app.unread_first {
+            let _ = app.update(super::Message::ToggleUnreadFirst);
+        }
+        let first = app.articles[0].id;
+        let _ = app.update(super::Message::SelectArticle(first));
+        // One more story pushes the read one past the page in the database
+        db.upsert_article(feed, None, "late", "late", None, None, None, None, None, None, None).unwrap();
+        app.reload_data();
+        assert_eq!(app.articles.len(), super::ARTICLE_PAGE_SIZE + 1);
+        assert_eq!(app.articles[1].id, first);
     }
 
     /// A tagged story is shown in its tag instead of its folder, and

@@ -4,6 +4,7 @@ pub mod db;
 pub mod desktop;
 pub mod feed;
 pub mod follow_cursor;
+pub mod keep_place;
 pub mod key_press;
 pub mod lazy_load;
 pub mod icons;
