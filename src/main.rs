@@ -1,4 +1,5 @@
 pub mod app;
+pub mod browser;
 pub mod context_menu;
 pub mod db;
 pub mod desktop;

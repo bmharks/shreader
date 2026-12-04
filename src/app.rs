@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use iced::mouse;
@@ -10,6 +11,7 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, Vector}
 
 use crate::db::Database;
 use crate::opml;
+use crate::browser::{self, FirefoxProfile};
 use crate::feed::{FeedFetcher, FeedPreview, StoryImage};
 use crate::story_content::{self, Block, LinkSpan};
 use crate::context_menu::context_menu;
@@ -69,6 +71,8 @@ const UNREAD_FIRST_SETTING: &str = "unread_first";
 
 /// Setting: show messages in the corner of the window (default), or none
 const NOTIFICATIONS_SETTING: &str = "notifications";
+/// The Firefox profile directory links open in; unset for the default browser
+const OPEN_LINKS_SETTING: &str = "open_links_in";
 
 /// Story list column width: default, limits, and where it's saved
 const ARTICLE_LIST_DEFAULT_WIDTH: f32 = 360.0;
@@ -159,6 +163,9 @@ pub struct RssApp {
     image_downloads: HashMap<String, iced::task::Handle>,
     /// Whether story images load automatically (`LOAD_IMAGES_SETTING`)
     load_images: bool,
+    /// The Firefox profile links open in, rather than the default browser
+    /// (`OPEN_LINKS_SETTING`)
+    link_profile: Option<PathBuf>,
     /// Whether messages pop up in the corner (`NOTIFICATIONS_SETTING`)
     notifications: bool,
     /// The light theme instead of the dark one (`THEME_SETTING`)
@@ -339,6 +346,8 @@ struct SettingsState {
     import_result: Option<(String, bool)>,
     /// Outcome of the last export: (message, is_error)
     export_result: Option<(String, bool)>,
+    /// The Firefox profiles links can open in, read when Settings opens
+    firefox_profiles: Vec<FirefoxProfile>,
 }
 
 /// State of the "Add feed" dialog.
@@ -408,6 +417,7 @@ pub enum Message {
     AutoRefreshTick,
     SetAutoRefresh(bool),
     SetLoadImages(bool),
+    SetLinkOpener(LinkOpener),
     SetNotifications(bool),
     SetLightMode(bool),
     ToggleUnreadFirst,
@@ -575,6 +585,7 @@ impl RssApp {
             image_queue: VecDeque::new(),
             image_downloads: HashMap::new(),
             load_images: true,
+            link_profile: None,
             notifications: true,
             light_mode: false,
             unread_first: false,
@@ -625,6 +636,9 @@ impl RssApp {
             app.article_list_width = width;
         }
 
+        if let Ok(Some(dir)) = app.db.get_setting(OPEN_LINKS_SETTING) {
+            app.link_profile = Some(PathBuf::from(dir)).filter(|d| !d.as_os_str().is_empty());
+        }
         if let Ok(Some(on)) = app.db.get_setting(LOAD_IMAGES_SETTING) {
             app.load_images = on != "false";
         }
@@ -1021,7 +1035,7 @@ impl RssApp {
             }
             Message::ReaderMouseReleased => {
                 match self.pressed_link.take() {
-                    Some(url) => open_link(&url),
+                    Some(url) => open_link(&url, self.link_profile.clone()),
                     None => Task::none(),
                 }
             }
@@ -1132,6 +1146,7 @@ impl RssApp {
                     choosing_file: false,
                     import_result: None,
                     export_result: None,
+                    firefox_profiles: browser::firefox_profiles(),
                 });
                 Task::none()
             }
@@ -1573,6 +1588,15 @@ impl RssApp {
                 let _ = self.db.set_setting(NOTIFICATIONS_SETTING, if on { "true" } else { "false" });
                 Task::none()
             }
+            Message::SetLinkOpener(opener) => {
+                self.link_profile = match opener {
+                    LinkOpener::DefaultBrowser => None,
+                    LinkOpener::Firefox(profile) => Some(profile.dir),
+                };
+                let dir = self.link_profile.as_deref().map(|d| d.to_string_lossy().into_owned());
+                let _ = self.db.set_setting(OPEN_LINKS_SETTING, dir.as_deref().unwrap_or(""));
+                Task::none()
+            }
             Message::SetLoadImages(on) => {
                 self.load_images = on;
                 let _ = self.db.set_setting(LOAD_IMAGES_SETTING, if on { "true" } else { "false" });
@@ -1960,7 +1984,7 @@ impl RssApp {
             }
             Message::OpenUrl(url) => {
                 self.reader_text_menu = None;
-                open_link(&url)
+                open_link(&url, self.link_profile.clone())
             }
             Message::LinkNotOpened(e) => {
                 self.status_message = Some((e, true));
@@ -3135,6 +3159,47 @@ impl RssApp {
         ]
         .spacing(6);
 
+        // Opening links: the default browser or a Firefox profile. A chosen
+        // profile that's gone stays listed, so the choice still shows.
+        let mut link_choices = vec![LinkOpener::DefaultBrowser];
+        link_choices.extend(settings.firefox_profiles.iter().cloned().map(LinkOpener::Firefox));
+        let current = match &self.link_profile {
+            None => LinkOpener::DefaultBrowser,
+            Some(dir) => settings
+                .firefox_profiles
+                .iter()
+                .find(|p| &p.dir == dir)
+                .cloned()
+                .map(LinkOpener::Firefox)
+                .unwrap_or_else(|| {
+                    let missing = LinkOpener::Firefox(FirefoxProfile {
+                        name: format!("{} (not found)", dir.file_name().unwrap_or_default().to_string_lossy()),
+                        dir: dir.clone(),
+                    });
+                    link_choices.push(missing.clone());
+                    missing
+                }),
+        };
+        let links_section = column![
+            text("Opening links").size(14),
+            row![
+                text("Open links in").size(12),
+                pick_list(link_choices, Some(current), Message::SetLinkOpener)
+                    .text_size(12)
+                    .padding([3, 8]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(if settings.firefox_profiles.is_empty() {
+                "No Firefox profiles were found, so links open in your default browser."
+            } else {
+                "Choosing a Firefox profile opens links there without Firefox asking which profile to use. If it can't, they open in your default browser."
+            })
+            .size(12)
+            .style(dim_text),
+        ]
+        .spacing(6);
+
         // System tray
         let tray_section = column![
             text("System tray").size(14),
@@ -3274,6 +3339,8 @@ impl RssApp {
                 refresh_section,
                 horizontal_rule(1),
                 images_section,
+                horizontal_rule(1),
+                links_section,
                 horizontal_rule(1),
                 notifications_section,
                 horizontal_rule(1),
@@ -4934,18 +5001,29 @@ fn web_link(url: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-/// Opens a story's link in the default browser, in the background; a
-/// problem shows in the status bar.
-fn open_link(url: &str) -> Task<Message> {
-    match web_link(url) {
-        Ok(link) => Task::future(async move {
-            match open_in_browser(link).await {
-                Ok(()) => Message::Noop,
-                Err(e) => Message::LinkNotOpened(e),
+/// Opens a story's link in the background: in the Firefox profile in
+/// `firefox_profile` if one is chosen (see `browser`), otherwise in the
+/// default browser, which is also the fallback. A problem shows in the
+/// status bar.
+fn open_link(url: &str, firefox_profile: Option<PathBuf>) -> Task<Message> {
+    let link = match web_link(url) {
+        Ok(link) => link,
+        Err(e) => return Task::done(Message::LinkNotOpened(e)),
+    };
+    Task::future(async move {
+        let mut fallback_reason = None;
+        if let Some(dir) = firefox_profile {
+            match browser::open_in_firefox(&dir, &link).await {
+                Ok(()) => return Message::Noop,
+                Err(e) => fallback_reason = Some(e),
             }
-        }),
-        Err(e) => Task::done(Message::LinkNotOpened(e)),
-    }
+        }
+        match (open_in_browser(link).await, fallback_reason) {
+            (Ok(()), None) => Message::Noop,
+            (Ok(()), Some(reason)) => Message::LinkNotOpened(format!("{}. Opened in the default browser instead.", reason)),
+            (Err(e), _) => Message::LinkNotOpened(e),
+        }
+    })
 }
 
 /// Opens a web link in the default browser, through the desktop portal
@@ -5118,6 +5196,22 @@ const READER_ARROW_STEP: f32 = 60.0;
 /// A story's card in the list.
 fn story_card_id(article_id: i64) -> container::Id {
     container::Id::new(format!("story-{}", article_id))
+}
+
+/// Where links open: an entry in Settings' "Open links in" picker
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOpener {
+    DefaultBrowser,
+    Firefox(FirefoxProfile),
+}
+
+impl std::fmt::Display for LinkOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkOpener::DefaultBrowser => f.write_str("Default browser"),
+            LinkOpener::Firefox(profile) => write!(f, "Firefox: {}", profile.name),
+        }
+    }
 }
 
 /// What the story list is showing (see `RssApp::load_list_page`)
