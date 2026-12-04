@@ -439,7 +439,6 @@ pub enum Message {
     SearchChanged(String),
     ToggleStar(i64),
     ToggleRead(i64),
-    MarkAllRead,
     DeleteFeed(i64),
     OpenUrl(String),
     /// Opening a link failed (why)
@@ -1804,20 +1803,6 @@ impl RssApp {
                 });
                 self.reload_data();
                 self.sort_into_tags()
-            }
-            Message::MarkAllRead => {
-                let (target_feed, target_folder) = match self.active_filter {
-                    ActiveFilter::Feed(fid) => (Some(fid), None),
-                    ActiveFilter::Folder(foid) => (None, Some(foid)),
-                    _ => (None, None),
-                };
-                if let ActiveFilter::Tag(tag) = self.active_filter {
-                    let _ = self.db.set_tag_read(tag);
-                } else {
-                    let _ = self.db.set_all_articles_read(target_feed, target_folder);
-                }
-                self.reload_data();
-                Task::none()
             }
             Message::DeleteFeed(feed_id) => {
                 self.feed_menu = None;
@@ -4389,12 +4374,6 @@ impl RssApp {
                 );
             }
         }
-        let header_row = header_row.push(
-            button(text("Mark All Read").size(12))
-                .padding([4, 8])
-                .style(button::secondary)
-                .on_press(Message::MarkAllRead),
-        );
 
         // List of Articles
         let mut article_items = column![].spacing(6);
@@ -5658,11 +5637,13 @@ mod tests {
         assert_eq!(app.tag_views[0].total_count, 1);
         assert_eq!(app.open_article.as_ref().map(|a| (a.id, a.tag_id)), Some((ids[2], Some(tag))));
 
-        // Mark All Read in the folder leaves the tag's story alone
-        let _ = app.update(super::Message::MarkAllRead);
+        // Marking the folder read (its menu) leaves the tag's story alone
+        let tag_unread = app.tag_views[0].unread_count;
+        let _ = app.update(super::Message::SetFolderRead(folder, true));
         assert_eq!(app.folders[0].unread_count, 0);
+        assert_eq!(app.tag_views[0].unread_count, tag_unread);
         let _ = app.update(super::Message::SelectFilter(super::ActiveFilter::Tag(tag)));
-        let _ = app.update(super::Message::MarkAllRead);
+        let _ = app.update(super::Message::SetTagRead(tag));
         assert_eq!(app.tag_views[0].unread_count, 0);
 
         // A tag no folder uses any more goes from the sidebar (and its view)
