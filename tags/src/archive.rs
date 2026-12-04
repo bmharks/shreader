@@ -10,7 +10,7 @@ use rusqlite::Connection;
 /// The archive's schema version (`PRAGMA user_version`) this build uses:
 /// how many of Shreader's schema steps it has had (see `SCHEMA_STEPS` in
 /// Shreader's db.rs, which creates and upgrades the archive)
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// An archive's schema version (0 for one from before versions began)
 pub fn schema_version(conn: &Connection) -> Result<i64> {

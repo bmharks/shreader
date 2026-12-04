@@ -1372,13 +1372,10 @@ impl RssApp {
                 if !dialog.name_edited {
                     dialog.name.clear();
                 }
+                // Already subscribed is fine, in another folder (see
+                // `add_feed_dialog_view`), so it's looked up all the same
                 let url = normalize_feed_url(&dialog.url);
-                if url.as_ref().is_some_and(|url| self.feeds.iter().any(|f| &f.url == url)) {
-                    // No point fetching a feed that's already subscribed
-                    dialog.lookup = FeedLookup::Idle;
-                    dialog.error = Some("You're already subscribed to that URL.".to_string());
-                    Task::none()
-                } else if url.is_some() {
+                if url.is_some() {
                     dialog.lookup = FeedLookup::Pending;
                     // Wait for typing to pause rather than fetching on every keystroke
                     let generation = dialog.lookup_generation;
@@ -1448,12 +1445,18 @@ impl RssApp {
                     );
                     return Task::none();
                 };
-                if self.feeds.iter().any(|f| f.url == url) {
-                    dialog.error = Some("You're already subscribed to that URL.".to_string());
+                let folder_id = dialog.folder.id;
+                let name = dialog.name.trim().to_string();
+                if self.feed_in_folder(&url, folder_id, None).is_some() {
+                    let error = format!(
+                        "It's already in {}. Choose another folder to add a second copy.",
+                        self.folder_label(folder_id)
+                    );
+                    if let Some(dialog) = &mut self.add_feed {
+                        dialog.error = Some(error);
+                    }
                     return Task::none();
                 }
-                let name = dialog.name.trim().to_string();
-                let folder_id = dialog.folder.id;
                 self.add_feed = None;
                 if let Some(id) = folder_id {
                     self.expanded_folders.insert(id);
@@ -1905,17 +1908,26 @@ impl RssApp {
                         return Task::none();
                     }
                 }
-                if self.feeds.iter().any(|f| f.url == url && f.id != dialog.feed_id) {
-                    dialog.error = Some("You're already subscribed to that URL.".to_string());
+                let feed_id = dialog.feed_id;
+                let folder_id = self.feeds.iter().find(|f| f.id == feed_id).and_then(|f| f.folder_id);
+                if self.feed_in_folder(&url, folder_id, Some(feed_id)).is_some() {
+                    let error = format!("{} already has a feed with that URL.", self.folder_label(folder_id));
+                    if let Some(dialog) = &mut self.editing_feed {
+                        dialog.error = Some(error);
+                    }
                     return Task::none();
                 }
 
-                match self.db.update_feed_details(dialog.feed_id, &title, &url) {
+                match self.db.update_feed_details(feed_id, &title, &url) {
                     Ok(()) => {
                         self.editing_feed = None;
                         self.reload_data();
                     }
-                    Err(e) => dialog.error = Some(format!("Couldn't save: {}", e)),
+                    Err(e) => {
+                        if let Some(dialog) = &mut self.editing_feed {
+                            dialog.error = Some(format!("Couldn't save: {}", e));
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -2264,9 +2276,7 @@ impl RssApp {
         Task::perform(
             async move {
                 let title = title.unwrap_or_else(|| url.clone());
-                let feed_id = db
-                    .add_or_update_feed(&url, &title, None, None, folder_id)
-                    .map_err(|e| format!("Database error: {}", e))?;
+                let feed_id = db.add_feed(&url, &title, folder_id).map_err(|e| format!("Database error: {}", e))?;
 
                 let summary = fetcher.fetch_and_sync(&db, feed_id).await;
                 if let Some(error) = summary.error {
@@ -2694,6 +2704,15 @@ impl RssApp {
             .collect()
     }
 
+    /// The feed subscribed to `url` in `folder_id` (None = Uncategorized),
+    /// other than `except`. The same feed may be in several folders, but
+    /// only once in each.
+    fn feed_in_folder(&self, url: &str, folder_id: Option<i64>, except: Option<i64>) -> Option<&Feed> {
+        self.feeds
+            .iter()
+            .find(|f| f.url == url && f.folder_id == folder_id && Some(f.id) != except)
+    }
+
     fn folder_label(&self, folder_id: Option<i64>) -> String {
         match folder_id {
             Some(id) => self
@@ -2754,6 +2773,21 @@ impl RssApp {
         };
         let source_folder = dragged.folder_id;
         let feed_title = dragged.title.clone();
+
+        // A folder holds each URL once (a copy of the feed may be elsewhere)
+        let dest = match target {
+            DropTarget::Folder(dest) => Some(dest),
+            DropTarget::Feed(target_id) => self.feeds.iter().find(|f| f.id == target_id).map(|f| f.folder_id),
+        };
+        if let Some(dest) = dest.filter(|&dest| dest != source_folder) {
+            if self.feed_in_folder(&dragged.url, dest, Some(feed_id)).is_some() {
+                self.status_message = Some((
+                    format!("Couldn't move '{}': {} already has a copy of it.", feed_title, self.folder_label(dest)),
+                    true,
+                ));
+                return;
+            }
+        }
 
         let (dest_folder, result) = match target {
             DropTarget::Folder(dest) => {
@@ -3306,8 +3340,29 @@ impl RssApp {
                 .into(),
         };
 
+        // Already subscribed: a second copy can go in another folder
+        let url = normalize_feed_url(&dialog.url);
+        let copies: Vec<&Feed> = url.as_ref().map_or(Vec::new(), |url| self.feeds.iter().filter(|f| &f.url == url).collect());
+        let in_chosen = copies.iter().any(|f| f.folder_id == dialog.folder.id);
         let error: Element<'a, Message> = match &dialog.error {
             Some(error) => text(error).size(12).style(text::danger).into(),
+            None if in_chosen => text(format!(
+                "Already in {}. Choose another folder to add a second copy.",
+                self.folder_label(dialog.folder.id)
+            ))
+            .size(12)
+            .style(text::danger)
+            .into(),
+            None if !copies.is_empty() => {
+                let places: Vec<String> = copies.iter().map(|f| self.folder_label(f.folder_id)).collect();
+                text(format!(
+                    "Already in {}. This adds a second copy, with its own stories.",
+                    places.join(", ")
+                ))
+                .size(12)
+                .style(dim_text)
+                .into()
+            }
             None => Space::with_height(0).into(),
         };
 
@@ -3364,7 +3419,7 @@ impl RssApp {
                     .padding([5, 14])
                     .style(button::primary)
                     .on_press_maybe(
-                        (!dialog.url.trim().is_empty()).then_some(Message::SubmitAddFeed),
+                        (!dialog.url.trim().is_empty() && !in_chosen).then_some(Message::SubmitAddFeed),
                     ),
             ]
             .spacing(8),
@@ -5282,6 +5337,46 @@ mod tests {
     /// Sorting into tags finished
     fn sorted(app: &mut super::RssApp, result: Result<usize, String>) {
         let _ = app.update(super::Message::TagsSorted(result));
+    }
+
+    /// A feed already subscribed can be added again in another folder, but
+    /// not twice in one, by adding or by moving it
+    #[tokio::test]
+    async fn a_feed_can_be_copied_to_another_folder_only() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let tech = db.create_folder("Tech").unwrap();
+        let news = db.create_folder("News").unwrap();
+        let url = "https://f.example/rss";
+        let original = db.add_feed(url, "F", Some(tech)).unwrap();
+        let (mut app, _) = RssApp::new(db.clone(), false);
+
+        let open_dialog = |app: &mut RssApp, folder: i64| {
+            let _ = app.update(super::Message::OpenAddFeed);
+            let _ = app.update(super::Message::AddFeedUrlChanged(url.to_string()));
+            let choice = app.folder_choices().into_iter().find(|c| c.id == Some(folder)).unwrap();
+            let _ = app.update(super::Message::AddFeedFolderSelected(choice));
+            let _ = app.update(super::Message::SubmitAddFeed);
+        };
+        // Into the folder it's in: refused, the dialog stays open
+        open_dialog(&mut app, tech);
+        assert!(app.add_feed.as_ref().and_then(|d| d.error.as_ref()).is_some());
+        assert_eq!(db.get_feeds().unwrap().len(), 1);
+        let _ = app.update(super::Message::CancelAddFeed);
+
+        // Into another folder: a second copy
+        open_dialog(&mut app, news);
+        assert!(app.add_feed.is_none());
+        // The copy is added in the background, which tests don't run: here
+        // it's added directly
+        let copy = db.add_feed(url, "F", Some(news)).unwrap();
+        app.reload_data();
+        assert_eq!(app.feeds.iter().filter(|f| f.url == url).count(), 2);
+
+        // Moving the copy in with the original: refused
+        let _ = app.update(super::Message::MoveFeedTo(copy, Some(tech)));
+        assert_eq!(db.get_feed(copy).unwrap().unwrap().folder_id, Some(news));
+        assert!(app.status_message.as_ref().is_some_and(|(_, error)| *error));
+        assert_eq!(db.get_feed(original).unwrap().unwrap().folder_id, Some(tech));
     }
 
     /// Reloading the view that's showing keeps the stories in the order

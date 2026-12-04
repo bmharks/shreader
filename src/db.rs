@@ -223,14 +223,31 @@ impl Database {
                 SCHEMA_STEPS.len()
             );
         }
-        for (done, step) in SCHEMA_STEPS.iter().enumerate().skip(version as usize) {
-            let reached = done as i64 + 1;
-            let tx = conn.unchecked_transaction()?;
-            step(&tx).with_context(|| format!("upgrading the archive to version {}", reached))?;
-            tx.pragma_update(None, "user_version", reached)?;
-            tx.commit()?;
+        if version == SCHEMA_STEPS.len() as i64 {
+            return Ok(());
         }
-        Ok(())
+        // Foreign keys are off while the steps run, so a step can rebuild a
+        // table (SQLite's way to change a column) without dropping the old
+        // one deleting what refers to it: a feed's stories, for example.
+        // Each step is checked to leave every reference whole. The setting
+        // can't change inside a transaction, so it's switched out here.
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        let upgraded = (|| -> Result<()> {
+            for (done, step) in SCHEMA_STEPS.iter().enumerate().skip(version as usize) {
+                let reached = done as i64 + 1;
+                let tx = conn.unchecked_transaction()?;
+                step(&tx).with_context(|| format!("upgrading the archive to version {}", reached))?;
+                let broken: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+                if broken > 0 {
+                    anyhow::bail!("upgrading the archive to version {} left {} broken references", reached, broken);
+                }
+                tx.pragma_update(None, "user_version", reached)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        upgraded
     }
 
     /// The connection, for the tags crate's functions (see
@@ -393,6 +410,9 @@ impl Database {
 
     // --- Feed Operations ---
 
+    /// Adds a feed, or updates the one already subscribed with this URL in
+    /// `folder_id` (with no folder, wherever it is). Given another folder
+    /// than the one it's in, the feed is added there as a second copy.
     pub fn add_or_update_feed(
         &self,
         url: &str,
@@ -402,26 +422,52 @@ impl Database {
         folder_id: Option<i64>,
     ) -> Result<i64> {
         let conn = self.lock();
+        // The feed with this URL in that folder. With no folder given, the
+        // one with this URL wherever it is (an uncategorized one first).
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM feeds WHERE url = ?1 AND (?2 IS NULL OR folder_id = ?2)
+                 ORDER BY folder_id IS ?2 DESC, id LIMIT 1",
+                params![url, folder_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = existing else {
+            return Self::insert_feed(&conn, url, title, description, site_url, folder_id);
+        };
         conn.execute(
             r#"
-            INSERT INTO feeds (url, title, description, site_url, folder_id)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(url) DO UPDATE SET
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE feeds.title END,
-                description = COALESCE(excluded.description, feeds.description),
-                site_url = COALESCE(excluded.site_url, feeds.site_url),
-                folder_id = COALESCE(excluded.folder_id, feeds.folder_id)
+            UPDATE feeds SET
+                title = CASE WHEN ?2 != '' THEN ?2 ELSE title END,
+                description = COALESCE(?3, description),
+                site_url = COALESCE(?4, site_url)
+            WHERE id = ?1
             "#,
+            params![id, title, description, site_url],
+        )?;
+        Ok(id)
+    }
+
+    /// Adds a feed, even if its URL is already subscribed in another folder
+    /// (a second copy, with its own stories). The app keeps a folder from
+    /// holding the same URL twice.
+    pub fn add_feed(&self, url: &str, title: &str, folder_id: Option<i64>) -> Result<i64> {
+        Self::insert_feed(&self.lock(), url, title, None, None, folder_id)
+    }
+
+    fn insert_feed(
+        conn: &Connection,
+        url: &str,
+        title: &str,
+        description: Option<&str>,
+        site_url: Option<&str>,
+        folder_id: Option<i64>,
+    ) -> Result<i64> {
+        conn.execute(
+            "INSERT INTO feeds (url, title, description, site_url, folder_id) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![url, title, description, site_url, folder_id],
         )?;
-
-        let id = conn.query_row(
-            "SELECT id FROM feeds WHERE url = ?1",
-            params![url],
-            |row| row.get(0),
-        )?;
-
-        Ok(id)
+        Ok(conn.last_insert_rowid())
     }
 
     /// Stores what a refresh learned about a feed, without touching what the
@@ -1126,7 +1172,7 @@ impl Database {
 /// is how many it has had. Changes go in a new step at the end (a step that
 /// has shipped is never edited), with `shreader_tags::archive::SCHEMA_VERSION`
 /// raised to match. The tag tables are the tags crate's, and set up here too.
-const SCHEMA_STEPS: &[fn(&Connection) -> Result<()>] = &[base_schema, decode_titles_once];
+const SCHEMA_STEPS: &[fn(&Connection) -> Result<()>] = &[base_schema, decode_titles_once, feed_copies_in_folders];
 
 /// Step 1: the schema as it was when versions began. Archives from before
 /// then are already partly there, so each part is only added if missing.
@@ -1287,6 +1333,56 @@ fn decode_titles_once(conn: &Connection) -> Result<()> {
             tracing::info!("Decoded HTML character references in {} story titles", fixed);
         }
     }
+    Ok(())
+}
+
+/// Step 3: a feed's URL is no longer unique, so the same feed can be in
+/// more than one folder (each copy keeps its own stories). The app keeps a
+/// folder from holding the same URL twice. SQLite can't drop a UNIQUE
+/// constraint, so the table is rebuilt; foreign keys are off while steps
+/// run, so dropping the old table leaves the stories alone.
+fn feed_copies_in_folders(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE feeds_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT,
+            site_url TEXT,
+            last_fetched_at TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            sort_order INTEGER,
+            intake_day TEXT,
+            intake_stories INTEGER NOT NULL DEFAULT 0,
+            intake_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        "#,
+    )?;
+    let columns = |table: &str| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = stmt.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(names)
+    };
+    let old = columns("feeds")?;
+    let new = columns("feeds_new")?;
+    // Nothing is left behind: a column this step doesn't know stops it
+    if let Some(unknown) = old.iter().find(|c| !new.contains(c)) {
+        anyhow::bail!("the feeds table has a column this version doesn't know: {}", unknown);
+    }
+    let copied = old.join(", ");
+    conn.execute_batch(&format!(
+        r#"
+        INSERT INTO feeds_new ({copied}) SELECT {copied} FROM feeds;
+        DROP TABLE feeds;
+        ALTER TABLE feeds_new RENAME TO feeds;
+        CREATE INDEX idx_feeds_folder_id ON feeds(folder_id);
+        CREATE INDEX idx_feeds_url ON feeds(url);
+        "#
+    ))?;
     Ok(())
 }
 
@@ -1571,6 +1667,52 @@ mod tests {
         if titles_decoded {
             conn.execute("INSERT INTO settings VALUES ('titles_decoded', 'true')", []).unwrap();
         }
+    }
+
+    /// Rebuilding the feeds table (step 3) keeps the feeds and their
+    /// stories, and lets a feed's URL be subscribed in a second folder
+    #[test]
+    fn feeds_can_have_copies_in_other_folders_after_upgrading() {
+        let root = std::env::temp_dir().join(format!("shreader-copies-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("archive.db");
+        unversioned_archive(&path, true);
+        let db = Database::open(&path).unwrap();
+
+        let feeds = db.get_feeds().unwrap();
+        assert_eq!((feeds.len(), feeds[0].url.as_str(), feeds[0].title.as_str()), (1, "https://f.example/rss", "F"));
+        assert_eq!(db.get_articles(&Default::default()).unwrap().len(), 1, "the story survived the rebuild");
+        let foreign_keys: bool = db.with_conn(|c| c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap());
+        assert!(foreign_keys, "back on after upgrading");
+
+        let folder = db.create_folder("News").unwrap();
+        let copy = db.add_feed("https://f.example/rss", "F", Some(folder)).unwrap();
+        assert_ne!(copy, feeds[0].id);
+        assert_eq!(db.get_feeds().unwrap().len(), 2);
+        // Deleting the folder sends the copy to Uncategorized, next to the original
+        db.delete_folder(folder).unwrap();
+        assert_eq!(db.get_feeds().unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Updating by URL finds the feed in the folder given; another folder
+    /// gets a copy
+    #[test]
+    fn add_or_update_feed_works_per_folder() {
+        let db = Database::open_in_memory().unwrap();
+        let tech = db.create_folder("Tech").unwrap();
+        let news = db.create_folder("News").unwrap();
+        let url = "https://a.com/feed";
+        let a = db.add_or_update_feed(url, "A", None, None, Some(tech)).unwrap();
+        assert_eq!(db.add_or_update_feed(url, "A again", None, None, Some(tech)).unwrap(), a);
+        // No folder given: the one it's in, wherever that is
+        assert_eq!(db.add_or_update_feed(url, "", None, None, None).unwrap(), a);
+        assert_eq!(db.get_feed(a).unwrap().unwrap().title, "A again");
+        let copy = db.add_or_update_feed(url, "A", None, None, Some(news)).unwrap();
+        assert_ne!(copy, a);
+        assert_eq!(db.get_feed(a).unwrap().unwrap().folder_id, Some(tech), "the original stays where it was");
     }
 
     #[test]
